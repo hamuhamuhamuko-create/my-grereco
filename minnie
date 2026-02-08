@@ -1,0 +1,159 @@
+app.py
+import streamlit as st
+import openai
+import os
+
+# --- 1. ページ基本設定 ---
+st.set_page_config(page_title="GraReco AI Maker", layout="wide", initial_sidebar_state="expanded")
+
+st.title("🎨 グラレコ作成 AI アシスタント")
+st.markdown("Zoom音声から議事録作成、グラレコ生成、Slack投稿までを一気通貫で行います。")
+
+# --- 2. サイドバー（設定） ---
+with st.sidebar:
+    st.header("⚙️ 設定")
+    api_key = st.text_input("OpenAI API Keyを入力してください", type="password")
+    if api_key:
+        openai.api_key = api_key
+    
+    st.info("※音声ファイルは25MB以下である必要があります。大きい場合は分割してアップロードしてください。")
+
+# --- 3. セッション状態の初期化 ---
+# ページをリロードしてもデータが消えないようにします
+if "transcript" not in st.session_state: st.session_state.transcript = ""
+if "minutes" not in st.session_state: st.session_state.minutes = ""
+if "image_url" not in st.session_state: st.session_state.image_url = None
+if "slack_draft" not in st.session_state: st.session_state.slack_draft = ""
+
+# --- 4. メイン処理フロー ---
+
+# --- STEP 1: 音声アップロード & 文字起こし ---
+st.header("1. 音声データのアップロード")
+audio_file = st.file_uploader("Zoomの音声・動画ファイルをアップロードしてください", type=["mp3", "m4a", "wav", "mp4"])
+
+if audio_file and st.button("🎤 文字起こしを開始"):
+    if not api_key:
+        st.error("APIキーを入力してください")
+    else:
+        with st.spinner("Whisperが音声を解析中..."):
+            try:
+                # 一時ファイルとして保存
+                with open("temp_audio_file", "wb") as f:
+                    f.write(audio_file.read())
+                
+                # Whisper API 呼び出し
+                with open("temp_audio_file", "rb") as f:
+                    response = openai.Audio.transcribe("whisper-1", f)
+                
+                st.session_state.transcript = response["text"]
+                st.success("文字起こしが完了しました！")
+            except Exception as e:
+                st.error(f"エラーが発生しました: {e}")
+
+# 文字起こし結果の編集エリア
+if st.session_state.transcript:
+    st.session_state.transcript = st.text_area("文字起こし結果（手修正可能）", st.session_state.transcript, height=200)
+
+
+# --- STEP 2: 議事録の生成 ---
+st.header("2. 議事録の生成")
+
+# ユーザー指定のプロンプト2
+minutes_system_prompt = """あなたは会議や講演の内容を詳細かつ構造化された形式で要約する専門家です。以下の指示に従って、提供された音声テキストを分析し、Markdown形式で整理された要約を作成してください。
+【要約作成の基本方針】
+1. 内容の網羅性を最優先し、重要な情報の見落としがないようにする
+2. Markdown形式で階層構造を表現する
+3. 具体例や事例も含めて理解しやすくする
+4. 視覚的な区切りを使って読みやすくする
+5. 関連する話題はグループ化する
+6. テキスト全体を複数回精読し、以下の要素をすべて抽出する
+   - 登場する概念や考え方
+   - 具体的な事例や取り組み
+   - 参加者の発言や意見
+   - 成功/失敗事例とその学び
+   - プロジェクトや活動の詳細
+   - 組織や人物の関係性
+   - 時系列の流れ
+   - 数値や具体的なデータ
+7. 抽出した要素を主要な話題ごとに分類・整理する
+8. 話題間の関連性や文脈も保持する
+【出力形式】
+# [タイトル]
+`キーワード1` `キーワード2` `キーワード3` ...
+## 📃 基本情報
+- 項目：内容
+## 📝 概要
+段落形式で記述
+## 🔖 主要な話題と詳細
+### [トピック]
+- 内容
+## ❓ 重要な質問や議論点
+## 📚 今後の課題や検討事項
+"""
+
+if st.session_state.transcript and st.button("📝 議事録を生成"):
+    with st.spinner("GPT-4oが議事録を作成中..."):
+        try:
+            response = openai.ChatCompletion.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": minutes_system_prompt},
+                    {"role": "user", "content": f"以下のテキストを元に作成してください:\n\n{st.session_state.transcript}"}
+                ]
+            )
+            st.session_state.minutes = response.choices[0].message.content
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
+
+if st.session_state.minutes:
+    st.session_state.minutes = st.text_area("議事録プレビュー（手修正可能）", st.session_state.minutes, height=300)
+
+
+# --- STEP 3: グラレコの生成 ---
+st.header("3. グラレコの生成")
+
+# ユーザー指定のプロンプト3
+if st.session_state.minutes and st.button("🎨 グラレコ（画像）を生成"):
+    with st.spinner("DALL-E 3が画像を生成中...（約30秒かかります）"):
+        try:
+            # DALL-E 3は日本語の読み込みは得意ですが、プロンプト自体に議事録が長すぎるとエラーになるため要約して渡す
+            image_generation_prompt = f"【指示】以下の議事録を元に、一枚の画像として「グラフィックレコーディング（グラレコ）」を生成してください。これは画像生成タスクです。テキストでの説明やコードブロックは出力せず画像のみ生成してください。【要件】参加していない人でも内容が伝わるように詳細かつ網羅的に、正確性を優先し、図形や矢印、イラストを使って視覚的に整理してください。 \n\n【議事録内容】\n{st.session_state.minutes[:2000]}"
+            
+            response = openai.Image.create(
+                model="dall-e-3",
+                prompt=image_generation_prompt,
+                size="1024x1024",
+                quality="hd",
+                n=1,
+            )
+            st.session_state.image_url = response.data[0].url
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
+
+if st.session_state.image_url:
+    st.image(st.session_state.image_url, caption="生成されたグラレコ（右クリックで保存可能）")
+    st.info("※DALL-E 3の特性上、画像内の日本語テキストは完全に正確ではない場合があります。構造やイメージの把握にご活用ください。")
+
+
+# --- STEP 4: Slack投稿文の生成 ---
+st.header("4. Slack投稿文の生成")
+
+if st.session_state.minutes and st.button("💬 Slack投稿文を作成"):
+    with st.spinner("投稿用たたき台を作成中..."):
+        try:
+            slack_system_prompt = "あなたは優秀な秘書です。提供された議事録を元に、Slackで共有するための簡潔かつ要点が伝わる投稿文を作成してください。適切な絵文字を使い、箇条書きで分かりやすくまとめてください。"
+            response = openai.ChatCompletion.create(
+                model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": slack_system_prompt},
+                    {"role": "user", "content": st.session_state.minutes}
+                ]
+            )
+            st.session_state.slack_draft = response.choices[0].message.content
+        except Exception as e:
+            st.error(f"エラーが発生しました: {e}")
+
+if st.session_state.slack_draft:
+    st.session_state.slack_draft = st.text_area("Slack投稿文案（手修正可能）", st.session_state.slack_draft, height=200)
+    st.success("全ての工程が完了しました！")
+    
